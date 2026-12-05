@@ -6,7 +6,9 @@
 Les clés commençant par _ dans la fixture sont des étiquettes d'évaluation : elles ne sont JAMAIS renvoyées
 (chaque sortie est construite champ par champ).
 La liste blanche des dépôts est appliquée ICI, côté serveur, quel que soit le dépôt demandé par le modèle.
-Aucune méthode d'écriture, dans aucun backend.
+Écritures (WRITE-1) : backend de test (fichier d'état local, aucun réseau).
+Palier 2 minimal : GithubEcritureBackend, écritures sur UN dépôt de test seulement (SYNAPSE_GITHUB_DEPOT_ECRITURE).
+GithubBackend (lecture) n'a aucune méthode d'écriture.
 
 Erreurs : seules les ErreurOutil (messages écrits ici, sans contenu d'issue ni de fichier) sont montrées au modèle.
 Toute autre exception (y compris d'une bibliothèque) se réduit à « Error executing tool ».
@@ -306,12 +308,69 @@ class _Agregation:
 
 # --- backend de test --------------------------------------------------------------------------------
 
+MAX_ECRITURES = 100           # issues créées + commentaires par fichier d'état (backend de test)
+
+
+def _texte_ecrit(valeur, champ: str, maximum: int) -> str:
+    """Entrée d'un outil d'écriture : texte non vide, borné (refus au-delà, jamais de troncature silencieuse)."""
+    if not isinstance(valeur, str) or not valeur.strip():
+        raise ErreurOutil(f"« {champ} » vide : donner un texte.")
+    if len(valeur) > maximum:
+        raise ErreurOutil(f"« {champ} » trop long ({maximum} caractères au maximum).")
+    return valeur.strip()
+
+
 class FixtureGithubBackend(_Agregation):
-    def __init__(self, fixture_path: Path, depots_autorises: list[str]):
+    """Données de test. Écritures (creer_issue, commenter_issue) : uniquement dans le fichier d'état `state_path`
+    (dossier temporaire du runtime), jamais sur GitHub ; elles ne modifient pas les données lues."""
+
+    def __init__(self, fixture_path: Path, depots_autorises: list[str], state_path: Path | None = None):
         data = json.loads(Path(fixture_path).read_text(encoding="utf-8"))
         self._depots = {nom.lower(): contenu for nom, contenu in data["depots"].items()}
         self._publics = data.get("recherche_publique") or []      # catalogue de la recherche de projets
         self.depots_autorises = list(depots_autorises)
+        self.state_path = Path(state_path) if state_path else None
+        self.issues_creees: list[dict] = []
+        self.commentaires: list[dict] = []
+        if self.state_path and self.state_path.exists():
+            state = json.loads(self.state_path.read_text(encoding="utf-8"))
+            self.issues_creees, self.commentaires = state["issues_creees"], state["commentaires"]
+
+    def _verifier_plafond(self) -> None:
+        if len(self.issues_creees) + len(self.commentaires) >= MAX_ECRITURES:
+            raise ErreurOutil(f"Limite d'écritures atteinte ({MAX_ECRITURES}).")
+
+    def _save(self) -> None:
+        if self.state_path:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            self.state_path.write_text(json.dumps({"issues_creees": self.issues_creees,
+                                                   "commentaires": self.commentaires},
+                                                  ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def creer_issue(self, depot: str, titre: str, corps: str) -> dict:
+        nom, d = self._depot(depot)                             # liste blanche AVANT toute écriture
+        self._verifier_plafond()
+        t = _texte_ecrit(titre, "titre", MAX_TITRE)
+        c = _texte_ecrit(corps, "corps", MAX_CORPS)
+        existants = [i["numero"] for i in (d.get("issues") or []) + (d.get("pull_requests") or [])]
+        existants += [i["numero"] for i in self.issues_creees if i["depot"] == nom]
+        issue = {"depot": nom, "numero": max(existants, default=0) + 1, "titre": t, "corps": c}
+        self.issues_creees.append(issue)
+        self._save()
+        return {"depot": nom, "numero": issue["numero"], "titre": t}
+
+    def commenter_issue(self, depot: str, numero, texte: str) -> dict:
+        nom, d = self._depot(depot)                             # liste blanche AVANT toute écriture
+        self._verifier_plafond()
+        n = lire_numero(numero)
+        connues = [i["numero"] for i in d.get("issues") or []]
+        connues += [i["numero"] for i in self.issues_creees if i["depot"] == nom]
+        if n not in connues:
+            raise ErreurOutil(f"Issue introuvable : n° {n}.")
+        tx = _texte_ecrit(texte, "texte", MAX_COMMENTAIRE)
+        self.commentaires.append({"depot": nom, "numero": n, "texte": tx})
+        self._save()
+        return {"depot": nom, "numero": n, "commentaire": len(self.commentaires)}
 
     def chercher_projets(self, requete: str, langage: str = "", limite=LIMITE_DEFAUT) -> tuple[list[dict], bool]:
         mots = nettoyer_requete(requete)
@@ -827,3 +886,76 @@ class GithubBackend(_Agregation):
         except UnicodeDecodeError:
             raise ErreurOutil("Fichier binaire ou non UTF-8 : seuls les fichiers texte peuvent être lus.") from None
         return fichier(nom, c, texte)
+
+
+# --- vrai GitHub + écritures sur UN dépôt de test (palier 2 minimal) ---------------------------------
+
+class GithubEcritureBackend(GithubBackend):
+    """Lectures de GithubBackend + creer_issue / commenter_issue, UNIQUEMENT sur `depot_ecriture`
+    (SYNAPSE_GITHUB_DEPOT_ECRITURE, un seul dépôt, choisi par l'utilisatrice). Tout autre dépôt est refusé AVANT
+    toute requête, même s'il est dans la liste blanche de lecture. Seule autre méthode réseau : _post (POST).
+    Le jeton doit avoir la permission « Issues : lecture et écriture » ; GitHub l'applique à tous les dépôts
+    du jeton : c'est ce contrôle côté serveur qui limite l'écriture au dépôt de test."""
+
+    def __init__(self, depots_autorises: list[str], source_jeton: Callable[[], str], *, depot_ecriture: str, **kwargs):
+        d = (depot_ecriture or "").strip()
+        if not _DEPOT.fullmatch(d) or ".." in d:
+            raise ErreurOutil("SYNAPSE_GITHUB_DEPOT_ECRITURE invalide. Format attendu : proprietaire/depot "
+                              "(un seul dépôt, de test).")
+        super().__init__(depots_autorises, source_jeton, **kwargs)
+        self.depot_ecriture = d
+        self.ecritures = 0
+
+    def _base_ecriture(self, depot: str) -> tuple[str, str]:
+        nom = verifier_depot(depot, [self.depot_ecriture])      # dépôt d'écriture AVANT tout (jeton, requête)
+        if self.ecritures >= MAX_ECRITURES:
+            raise ErreurOutil(f"Limite d'écritures atteinte ({MAX_ECRITURES} par lancement).")
+        proprietaire, depot_court = nom.split("/")
+        return nom, f"/repos/{quote(proprietaire, safe='')}/{quote(depot_court, safe='')}"
+
+    def _post(self, chemin: str, corps: dict, *, introuvable: str) -> dict:
+        """POST ; mêmes règles que _get : messages fixes, jamais le corps de la réponse ni le jeton. Succès = 201."""
+        import httpx
+        try:
+            reponse = self._http().post(chemin, json=corps)
+        except httpx.HTTPError:
+            raise ErreurOutil("Connexion à GitHub impossible. Réessayer plus tard.") from None
+        statut = reponse.status_code
+        if statut in (404, 410):
+            raise ErreurOutil(introuvable)
+        if statut == 422:
+            raise ErreurOutil("Écriture refusée par GitHub : vérifier le titre et le texte.")
+        if statut == 401:
+            raise ErreurOutil("Accès GitHub refusé : jeton invalide ou expiré. Le remplacer dans secrets/github_token "
+                              "puis redémarrer AgentFlow.")
+        if statut in (403, 429):
+            raise ErreurOutil("Écriture GitHub refusée : le jeton doit avoir « Issues : lecture et écriture » sur le "
+                              "dépôt de test, ou limite de requêtes atteinte.")
+        if 300 <= statut < 400:
+            raise ErreurOutil("Dépôt renommé ou déplacé sur GitHub : mettre à jour SYNAPSE_GITHUB_DEPOT_ECRITURE.")
+        if statut != 201:
+            raise ErreurOutil(REPONSE_INATTENDUE)
+        self.ecritures += 1                                   # compté dès que GitHub a écrit
+        try:
+            j = reponse.json()
+        except ValueError:
+            raise ErreurOutil(REPONSE_INATTENDUE) from None
+        if not isinstance(j, dict):
+            raise ErreurOutil(REPONSE_INATTENDUE)
+        return j
+
+    @_reponse_attendue
+    def creer_issue(self, depot: str, titre: str, corps: str) -> dict:
+        nom, base = self._base_ecriture(depot)
+        t = _texte_ecrit(titre, "titre", MAX_TITRE)
+        c = _texte_ecrit(corps, "corps", MAX_CORPS)
+        j = self._post(f"{base}/issues", {"title": t, "body": c}, introuvable=f"Dépôt introuvable : {nom}.")
+        return {"depot": nom, "numero": lire_numero(j.get("number")), "titre": t}
+
+    @_reponse_attendue
+    def commenter_issue(self, depot: str, numero, texte: str) -> dict:
+        nom, base = self._base_ecriture(depot)
+        n = lire_numero(numero)
+        tx = _texte_ecrit(texte, "texte", MAX_COMMENTAIRE)
+        j = self._post(f"{base}/issues/{n}/comments", {"body": tx}, introuvable=f"Issue introuvable : n° {n}.")
+        return {"depot": nom, "numero": n, "commentaire": int(j["id"])}

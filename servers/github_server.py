@@ -1,15 +1,18 @@
-"""Serveur MCP GitHub, lecture seule.
+"""Serveur MCP GitHub.
 
 Backend choisi par SYNAPSE_GITHUB_BACKEND :
-  fixture (défaut) : dépôts synthétiques (data/fixtures/github.json)
-  github           : vrai GitHub, API REST en lecture seule (requêtes GET uniquement)
+  fixture (défaut) : dépôts synthétiques (data/fixtures/github.json) ; lectures + creer_issue et commenter_issue,
+                     qui n'écrivent que dans SYNAPSE_STATE_DIR/github_state.json (aucun réseau)
+  github           : vrai GitHub, API REST en lecture seule (requêtes GET uniquement), AUCUN outil d'écriture
+  github_ecriture  : palier 2 minimal ; lectures de « github » + creer_issue / commenter_issue sur UN seul dépôt
+                     (SYNAPSE_GITHUB_DEPOT_ECRITURE), refus de tout autre dépôt avant toute requête
 Liste blanche des dépôts : SYNAPSE_GITHUB_REPOS (« proprietaire/depot,... », 10 au maximum).
   fixture : dépôts demo/ par défaut ; github : si vide, découverte (D7) au premier appel d'outil des dépôts dont
   le compte du jeton est propriétaire (GET /user/repos, 50 au maximum).
 Jeton (backend github) : SYNAPSE_GITHUB_TOKEN ou secrets/github_token, lu au premier appel d'outil.
   Lancé par l'agent (chat.py, run_api.py) : SEUL le fichier secrets/github_token est utilisé, car le SDK mcp
   ne transmet pas os.environ au serveur et le runtime ne lui passe jamais le jeton.
-Aucun outil d'écriture, dans aucun backend.
+Les outils exposés sont exactement core.registry.outils_github_attendus(backend).
 """
 import logging
 import os
@@ -20,8 +23,9 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
 
-from github_backend import (LIMITE_DEFAUT, LIMITE_MAX, MAX_DEPOTS, ErreurOutil, FixtureGithubBackend,
-                            GithubBackend, lire_jeton, lire_liste_blanche)
+from github_backend import (LIMITE_DEFAUT, LIMITE_MAX, MAX_COMMENTAIRE, MAX_CORPS, MAX_DEPOTS, MAX_TITRE,
+                            ErreurOutil, FixtureGithubBackend, GithubBackend, GithubEcritureBackend, lire_jeton,
+                            lire_liste_blanche)
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -34,11 +38,17 @@ BACKEND_NAME = os.getenv("SYNAPSE_GITHUB_BACKEND", "fixture")
 OUTILS_ATTENDUS = outils_github_attendus(BACKEND_NAME)      # valeur inconnue -> ValueError claire au démarrage
 
 if BACKEND_NAME == "fixture":
+    state_dir = Path(os.getenv("SYNAPSE_STATE_DIR", ROOT / "data" / "private"))
     backend = FixtureGithubBackend(ROOT / "data" / "fixtures" / "github.json",
-                                   lire_liste_blanche(os.getenv("SYNAPSE_GITHUB_REPOS", DEPOTS_FIXTURE)))
-else:   # "github" : SYNAPSE_GITHUB_REPOS vide -> découverte (D7) des dépôts du compte au premier appel
+                                   lire_liste_blanche(os.getenv("SYNAPSE_GITHUB_REPOS", DEPOTS_FIXTURE)),
+                                   state_dir / "github_state.json")
+elif BACKEND_NAME == "github":   # SYNAPSE_GITHUB_REPOS vide -> découverte (D7) des dépôts du compte au 1er appel
     backend = GithubBackend(lire_liste_blanche(os.getenv("SYNAPSE_GITHUB_REPOS", "")),
                             source_jeton=lambda: lire_jeton(ROOT), decouverte=True)
+else:   # "github_ecriture" (palier 2 minimal) : mêmes lectures + écritures sur UN dépôt de test
+    backend = GithubEcritureBackend(lire_liste_blanche(os.getenv("SYNAPSE_GITHUB_REPOS", "")),
+                                    source_jeton=lambda: lire_jeton(ROOT), decouverte=True,
+                                    depot_ecriture=os.getenv("SYNAPSE_GITHUB_DEPOT_ECRITURE", ""))
 
 if getattr(backend, "decouverte", False):       # liste inconnue au démarrage (aucun appel réseau ici)
     DEPOTS = "ceux du compte, voir lister_depots"
@@ -47,9 +57,12 @@ else:
     DEPOTS = ", ".join(backend.depots_autorises)
     _TOUS = f"vide = tous les dépôts ({DEPOTS})"
 
+DEPOTS_ECRITURE = getattr(backend, "depot_ecriture", None) or DEPOTS    # palier 2 : un seul dépôt d'écriture
+
 mcp = MCPServer("github")
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False)
+WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False)
 
 
 def _ou_erreur_lisible(appel):
@@ -172,6 +185,31 @@ def lire_pull_request(depot: str, numero: int) -> dict:
 )
 def lire_fichier(depot: str, chemin: str) -> dict:
     return {"fichier": _ou_erreur_lisible(lambda: backend.lire_fichier(depot, chemin))}
+
+
+# Écritures : backend de test seulement (outils_github_attendus("github") ne les contient pas).
+if "creer_issue" in OUTILS_ATTENDUS:
+    @mcp.tool(
+        annotations=WRITE,
+        description=("Crée une issue GitHub.\n"
+                     f"- depot : proprietaire/depot ({DEPOTS_ECRITURE}).\n"
+                     f"- titre : titre de l'issue ({MAX_TITRE} caractères au maximum).\n"
+                     f"- corps : texte de l'issue ({MAX_CORPS} caractères au maximum)."),
+    )
+    def creer_issue(depot: str, titre: str, corps: str) -> dict:
+        return {"issue": _ou_erreur_lisible(lambda: backend.creer_issue(depot, titre, corps))}
+
+
+if "commenter_issue" in OUTILS_ATTENDUS:
+    @mcp.tool(
+        annotations=WRITE,
+        description=("Ajoute un commentaire à une issue GitHub.\n"
+                     f"- depot : proprietaire/depot ({DEPOTS_ECRITURE}).\n"
+                     "- numero : numéro de l'issue.\n"
+                     f"- texte : texte du commentaire ({MAX_COMMENTAIRE} caractères au maximum)."),
+    )
+    def commenter_issue(depot: str, numero: int, texte: str) -> dict:
+        return {"commentaire": _ou_erreur_lisible(lambda: backend.commenter_issue(depot, numero, texte))}
 
 
 if __name__ == "__main__":

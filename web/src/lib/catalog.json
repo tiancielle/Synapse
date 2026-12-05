@@ -22,7 +22,7 @@
       "tools": [
         { "name": "chercher_mails", "label": "Chercher des mails", "risk": "read", "scope": "mail:read", "real": true },
         { "name": "lire_mail", "label": "Lire un mail", "risk": "read", "scope": "mail:read", "real": true },
-        { "name": "creer_brouillon", "label": "Créer un brouillon", "risk": "soft_write", "scope": "mail:draft", "real": false },
+        { "name": "creer_brouillon", "label": "Créer un brouillon", "risk": "sensitive", "scope": "mail:draft", "real": false },
         { "name": "envoyer_mail", "label": "Envoyer un mail", "risk": "sensitive", "scope": "mail:send", "real": false }
       ]
     },
@@ -41,7 +41,9 @@
         { "name": "lister_versions", "label": "Lister les versions", "risk": "read", "scope": "github:read", "real": true },
         { "name": "chercher_issues", "label": "Chercher dans les issues", "risk": "read", "scope": "github:read", "real": true },
         { "name": "chercher_projets", "label": "Chercher des projets publics", "risk": "read", "scope": "github:read", "real": true },
-        { "name": "lire_fichier", "label": "Lire un fichier", "risk": "read", "scope": "github:read", "real": true }
+        { "name": "lire_fichier", "label": "Lire un fichier", "risk": "read", "scope": "github:read", "real": true },
+        { "name": "creer_issue", "label": "Créer une issue", "risk": "sensitive", "scope": "github:write", "real": false },
+        { "name": "commenter_issue", "label": "Commenter une issue", "risk": "sensitive", "scope": "github:write", "real": false }
       ]
     }
   }

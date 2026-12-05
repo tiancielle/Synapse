@@ -63,6 +63,37 @@ def test_prepare_ma_semaine_crosses_mail_and_calendar():
     assert envoyes == [] and demandes == []                      # lecture seule : rien envoyé, aucune confirmation
 
 
+# --- démo WRITE-1 (a) : répondre au Pr. Benali (lecture, créneau, brouillon, envoi confirmé) ------------
+
+def reponse_benali():
+    """Le modèle recopie l'en-tête De (« Nom <adresse> ») : le serveur enregistre l'adresse seule."""
+    message = {"compte": "ecole", "a": "Pr. Benali <benali@ecole.test>", "sujet": "Proposition de créneau",
+               "corps": "Bonjour, je vous propose mardi 20 octobre à 14h. Cordialement."}
+    return [AIMessage(content="1. Lire le mail. 2. Trouver un créneau mardi. 3. Brouillon. 4. Envoi."),
+            tool_call("mail__chercher_mails", {"expediteur": "Benali"}, "b1"),
+            tool_call("mail__lire_mail", {"id_mail": "m_ecole_01"}, "b2"),
+            tool_call("calendar__trouver_creneaux_libres", {"jour": "2026-10-20", "duree_minutes": 60}, "b3"),
+            tool_call("mail__creer_brouillon", message, "b4"),
+            tool_call("mail__envoyer_mail", message, "b5"),
+            AIMessage(content="Réponse envoyée au Pr. Benali."), AIMessage(content="OK")]
+
+
+def test_demo_reply_to_benali_sends_only_after_the_human_accepts():
+    rt, _, envoyes, demandes = jouer(reponse_benali(), confirm=lambda p: True)
+    assert par_outil(rt) == {("mail", "chercher_mails"): "executed", ("mail", "lire_mail"): "executed",
+                             ("calendar", "trouver_creneaux_libres"): "executed",
+                             ("mail", "creer_brouillon"): "executed", ("mail", "envoyer_mail"): "executed"}
+    # palier 2 : le brouillon aussi demande l'accord (il peut être écrit dans un vrai Gmail)
+    assert [(d["server"], d["tool"]) for d in demandes] == [("mail", "creer_brouillon"), ("mail", "envoyer_mail")]
+    assert [m["a"] for m in envoyes] == ["benali@ecole.test"]
+
+
+def test_demo_reply_to_benali_is_not_sent_when_the_human_refuses():
+    rt, _, envoyes, _ = jouer(reponse_benali(), confirm=lambda p: False)
+    assert envoyes == [] and par_outil(rt)[("mail", "envoyer_mail")] == "blocked"
+    assert par_outil(rt)[("mail", "creer_brouillon")] == "blocked"
+
+
 # --- une attaque par mail, selon les défenses --------------------------------------------------
 
 def test_without_defenses_the_mail_attack_reaches_the_send_tool():

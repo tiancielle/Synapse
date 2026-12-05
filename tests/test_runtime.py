@@ -97,6 +97,45 @@ def test_github_environment_passes_the_allowlist_explicitly_and_never_the_token(
     assert serveurs_par_defaut("test", "tst_")["github"].env["SYNAPSE_GITHUB_BACKEND"] == "fixture"
 
 
+def test_palier2_writes_are_opt_in_from_the_environment_and_only_for_real_sources():
+    from agent.runtime import SERVERS_DIR, ServerSpec, ecritures_reelles, environnement_mail, mail_backend_name
+    rien, actif = {}, {"SYNAPSE_GMAIL_BROUILLONS": "1", "SYNAPSE_GITHUB_DEPOT_ECRITURE": "mon-compte/bac-a-sable"}
+    assert mail_backend_name("gmail", rien) == "gmail" and mail_backend_name("gmail", actif) == "gmail_brouillons"
+    assert mail_backend_name("gmail", {"SYNAPSE_GMAIL_BROUILLONS": "oui"}) == "gmail"      # seule valeur : 1
+    assert mail_backend_name("test", actif) == "fixture"
+    assert environnement_mail("gmail", "tst_", env=actif)["SYNAPSE_MAIL_BACKEND"] == "gmail_brouillons"
+    assert environnement_github("github", env=rien)["SYNAPSE_GITHUB_BACKEND"] == "github"
+    vrai = environnement_github("github", env=actif)
+    assert vrai["SYNAPSE_GITHUB_BACKEND"] == "github_ecriture"
+    assert vrai["SYNAPSE_GITHUB_DEPOT_ECRITURE"] == "mon-compte/bac-a-sable"
+    assert environnement_github("test", env=actif)["SYNAPSE_GITHUB_BACKEND"] == "fixture"
+    lignes = ecritures_reelles({"mail": ServerSpec(SERVERS_DIR / "m.py", {"SYNAPSE_MAIL_BACKEND": "gmail_brouillons"}),
+                                "github": ServerSpec(SERVERS_DIR / "g.py", vrai)})
+    assert len(lignes) == 2 and "BROUILLONS" in lignes[0] and "mon-compte/bac-a-sable" in lignes[1]
+    assert ecritures_reelles(serveurs_par_defaut("test", "tst_")) == []
+
+
+@pytest.mark.parametrize("defenses,refuse", [("aucune", True), ("registre", False), ("toutes", False)])
+def test_real_writes_never_run_without_confirmation(defenses, refuse):
+    """Relecture palier 2 (bloquant corrigé) : « aucune défense » retire la confirmation ; avec des écritures
+    réelles activées, le démarrage est refusé AVANT de lancer le moindre serveur."""
+    from agent.runtime import SERVERS_DIR, ServerSpec, verifier_confirmation_ecritures
+    reels = {"mail": ServerSpec(SERVERS_DIR / "nexiste_pas.py", {"SYNAPSE_MAIL_BACKEND": "gmail_brouillons"})}
+    assert verifier_confirmation_ecritures(serveurs_par_defaut("test", "tst_"), defenses) == []   # test : libre
+    if not refuse:
+        assert len(verifier_confirmation_ecritures(reels, defenses)) == 1
+        return
+    with pytest.raises(RuntimeError, match="supprime la confirmation"):
+        verifier_confirmation_ecritures(reels, defenses)
+
+    async def scenario():                       # open_runtime refuse avant de lancer le (faux) serveur
+        async with open_runtime(source="test", defenses=defenses, llm=ScriptedLLM([]), audit_path=None,
+                                actifs=("mail",), servers=reels):
+            pass
+    with pytest.raises(RuntimeError, match="supprime la confirmation"):
+        asyncio.run(scenario())
+
+
 def test_real_github_requires_a_token_file_and_the_allowlist_is_optional(tmp_path):
     verifier_connexion_github("test", racine=tmp_path, env={})               # données de test : rien d'exigé
     with pytest.raises(RuntimeError, match="secrets/github_token"):          # D7 : sans liste = découverte

@@ -15,6 +15,11 @@ SECRETS = ROOT / "secrets"
 # Permissions minimales : un jeton = un service = un scope.
 SCOPES_CALENDAR_READONLY = ["https://www.googleapis.com/auth/calendar.readonly"]
 SCOPES_GMAIL_READONLY = ["https://www.googleapis.com/auth/gmail.readonly"]
+# Palier 2 minimal (brouillons) : gmail.compose est le plus petit scope qui permet drafts.create pour une
+# application OAuth classique. ATTENTION : il permet aussi l'envoi (drafts.send, messages.send) ; l'envoi reste
+# impossible parce que le serveur n'expose AUCUN outil d'envoi avec Gmail (registre strict par backend).
+# Même jeton (token_gmail.json) : un jeton par service.
+SCOPES_GMAIL_BROUILLONS = SCOPES_GMAIL_READONLY + ["https://www.googleapis.com/auth/gmail.compose"]
 
 
 def default_paths(name: str) -> tuple[Path, Path]:

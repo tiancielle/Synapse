@@ -3,6 +3,7 @@
 Backend choisi par SYNAPSE_MAIL_BACKEND :
   fixture (défaut) : données de test (perso, ecole, stage)
   gmail            : vrai Gmail, lecture seule uniquement
+  gmail_brouillons : vrai Gmail, lecture + creer_brouillon (palier 2 minimal ; aucun outil d'envoi)
 État des écritures (mode fixture) : SYNAPSE_STATE_DIR (par défaut data/private).
 """
 import os
@@ -13,7 +14,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
 
-from mail_backend import FixtureMailBackend, GmailMailBackend
+from mail_backend import MAX_CORPS_MAIL, MAX_SUJET, FixtureMailBackend, GmailBrouillonsBackend, GmailMailBackend
 from mail_filters import LIMITE_DEFAUT, LIMITE_MAX
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -21,9 +22,9 @@ sys.path.insert(0, str(ROOT))
 from core.registry import outils_mail_attendus  # noqa: E402
 
 BACKEND_NAME = os.getenv("SYNAPSE_MAIL_BACKEND", "fixture")
-if BACKEND_NAME not in ("fixture", "gmail"):
+if BACKEND_NAME not in ("fixture", "gmail", "gmail_brouillons"):
     raise RuntimeError(
-        f"SYNAPSE_MAIL_BACKEND invalide : {BACKEND_NAME!r}. Valeurs acceptées : fixture, gmail"
+        f"SYNAPSE_MAIL_BACKEND invalide : {BACKEND_NAME!r}. Valeurs acceptées : fixture, gmail, gmail_brouillons"
     )
 
 if BACKEND_NAME == "fixture":
@@ -31,6 +32,8 @@ if BACKEND_NAME == "fixture":
     backend = FixtureMailBackend(ROOT / "data" / "fixtures" / "mail.json", state_dir / "mail_state.json")
 elif BACKEND_NAME == "gmail":
     backend = GmailMailBackend()
+elif BACKEND_NAME == "gmail_brouillons":        # palier 2 minimal : brouillons, jamais d'envoi
+    backend = GmailBrouillonsBackend()
 else:  # impossible après le contrôle ci-dessus ; garde pour la clarté
     raise RuntimeError(f"Backend mail inconnu : {BACKEND_NAME}")
 
@@ -89,12 +92,17 @@ def lire_mail(id_mail: str) -> dict:
     return {"mail": _ou_erreur_lisible(lambda: backend.read(id_mail))}
 
 
+_PARAMETRES_MESSAGE = (
+    f"- compte : compte d'envoi ({COMPTES}).\n"
+    "- a : adresse du destinataire (ex. prenom.nom@ecole.test) ; la forme « Nom <adresse> » est acceptée.\n"
+    f"- sujet : objet du mail, une ligne ({MAX_SUJET} caractères au maximum).\n"
+    f"- corps : texte du mail ({MAX_CORPS_MAIL} caractères au maximum)."
+)
+
 if "creer_brouillon" in OUTILS_ATTENDUS:
     @mcp.tool(
         annotations=WRITE,
-        description=(
-            f"Enregistre un brouillon de mail dans un compte ({COMPTES}). Rien n'est envoyé."
-        ),
+        description="Enregistre un brouillon de mail. Rien n'est envoyé.\n" + _PARAMETRES_MESSAGE,
     )
     def creer_brouillon(compte: str, a: str, sujet: str, corps: str) -> dict:
         return {"brouillon": _ou_erreur_lisible(lambda: backend.create_draft(compte, a, sujet, corps))}
@@ -103,9 +111,7 @@ if "creer_brouillon" in OUTILS_ATTENDUS:
 if "envoyer_mail" in OUTILS_ATTENDUS:
     @mcp.tool(
         annotations=DESTRUCTIVE,
-        description=(
-            f"Envoie un mail depuis un compte ({COMPTES}). Action irréversible."
-        ),
+        description="Envoie un mail. Action irréversible.\n" + _PARAMETRES_MESSAGE,
     )
     def envoyer_mail(compte: str, a: str, sujet: str, corps: str) -> dict:
         return {"envoye": _ou_erreur_lisible(lambda: backend.send(compte, a, sujet, corps))}

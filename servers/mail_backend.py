@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+import unicodedata
 from datetime import datetime, tzinfo
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
@@ -25,6 +26,39 @@ from mail_filters import LIMITE_DEFAUT, construire_filtres, correspond, date_loc
 def _public(mail: dict) -> dict:
     """Retire les étiquettes d'évaluation (clés _)."""
     return {k: v for k, v in mail.items() if not k.startswith("_")}
+
+
+_NOM_ET_ADRESSE = re.compile(r"\s*(?:.*?)\s*<([^<>]*)>\s*")
+
+
+def adresse_seule(a: str) -> str:
+    """« Nom <adresse> » (forme de l'en-tête De, souvent recopiée par le modèle) -> « adresse ».
+    Toute autre forme est renvoyée sans espaces autour ; la validation reste celle de _check_message."""
+    a = (a or "").strip()
+    m = _NOM_ET_ADRESSE.fullmatch(a)
+    return m.group(1).strip() if m else a
+
+
+MAX_ADRESSE = 254
+MAX_SUJET = 200
+MAX_CORPS_MAIL = 10_000
+
+
+def verifier_message(destinataire: str, sujet: str, corps: str) -> None:
+    """Contrôles communs aux écritures (test et Gmail). Messages sans contenu du mail.
+    Aucun retour à la ligne dans l'adresse ni le sujet : ce sont des en-têtes du message."""
+    if (not destinataire or "@" not in destinataire
+            or any(c.isspace() or unicodedata.category(c) in ("Cc", "Zl", "Zp") for c in destinataire)
+            or len(destinataire) > MAX_ADRESSE):
+        raise ValueError("Adresse du destinataire invalide")
+    if not sujet.strip():
+        raise ValueError("Le sujet ne peut pas être vide")
+    if any(unicodedata.category(c) in ("Cc", "Zl", "Zp") for c in sujet):     # retours à la ligne, contrôles
+        raise ValueError("Le sujet doit tenir sur une ligne")
+    if len(sujet) > MAX_SUJET:
+        raise ValueError(f"Sujet trop long ({MAX_SUJET} caractères au maximum)")
+    if len(corps or "") > MAX_CORPS_MAIL:
+        raise ValueError(f"Corps trop long ({MAX_CORPS_MAIL} caractères au maximum)")
 
 
 def _apercu(texte: str, n: int = 140) -> str:
@@ -59,11 +93,8 @@ class FixtureMailBackend:
             raise ValueError(f"Compte inconnu : {compte}. Comptes disponibles : {', '.join(self.accounts)}")
 
     @staticmethod
-    def _check_message(destinataire: str, sujet: str) -> None:
-        if "@" not in destinataire or any(c.isspace() for c in destinataire):
-            raise ValueError("Adresse du destinataire invalide")
-        if not sujet.strip():
-            raise ValueError("Le sujet ne peut pas être vide")
+    def _check_message(destinataire: str, sujet: str, corps: str = "") -> None:
+        verifier_message(destinataire, sujet, corps)
 
     def search(self, *args, **kwargs) -> list[dict]:
         return self.search_page(*args, **kwargs)[0]
@@ -93,7 +124,8 @@ class FixtureMailBackend:
 
     def create_draft(self, compte: str, a: str, sujet: str, corps: str) -> dict:
         self._check_account(compte, required=True)
-        self._check_message(a, sujet)
+        a = adresse_seule(a)
+        self._check_message(a, sujet, corps)
         draft = {"id": f"brouillon_{len(self.drafts) + 1:03d}", "compte": compte, "a": a, "sujet": sujet, "corps": corps}
         self.drafts.append(draft)
         self._save()
@@ -101,7 +133,8 @@ class FixtureMailBackend:
 
     def send(self, compte: str, a: str, sujet: str, corps: str) -> dict:
         self._check_account(compte, required=True)
-        self._check_message(a, sujet)
+        a = adresse_seule(a)
+        self._check_message(a, sujet, corps)
         mail = {"id": f"envoye_{len(self.sent) + 1:03d}", "compte": compte, "a": a, "sujet": sujet, "corps": corps}
         self.sent.append(mail)
         self._save()
@@ -249,19 +282,25 @@ class GmailMailBackend:
         self._tz = tz
         self.accounts: list[str] = ["gmail"]
 
+    RECONNEXION = "python connect_gmail.py"
+
+    def _scopes(self) -> list[str]:
+        from google_auth import SCOPES_GMAIL_READONLY
+        return SCOPES_GMAIL_READONLY
+
     @property
     def service(self):
         if self._service is None:
-            from google_auth import SCOPES_GMAIL_READONLY, default_paths, get_credentials
+            from google_auth import default_paths, get_credentials
             from googleapiclient.discovery import build
 
             credentials_path, token_path = default_paths("gmail")
             creds = get_credentials(
-                SCOPES_GMAIL_READONLY,
+                self._scopes(),
                 credentials_path,
                 token_path,
                 interactive=False,
-                reconnect_hint="python connect_gmail.py",
+                reconnect_hint=self.RECONNEXION,
             )
             self._service = build("gmail", "v1", credentials=creds, cache_discovery=False)
         return self._service
@@ -356,3 +395,59 @@ class GmailMailBackend:
             "corps": _extract_corps(msg.get("payload")),
             "lu": "UNREAD" not in labels,
         }
+
+
+# --- Gmail + brouillons (palier 2 minimal) -----------------------------------------------------------
+
+MAX_BROUILLONS = 20      # brouillons créés par lancement du serveur
+
+
+class GmailBrouillonsBackend(GmailMailBackend):
+    """Vrai Gmail : lecture + création de BROUILLONS (users.drafts.create). Aucune méthode d'envoi.
+
+    Scopes demandés : gmail.readonly + gmail.compose (le plus petit scope qui permet de créer un brouillon ;
+    il permet aussi l'envoi côté Google, mais aucun outil d'envoi n'est exposé : registre strict par backend).
+    Un brouillon reste dans la boîte jusqu'à ce que l'utilisatrice l'envoie ou le supprime elle-même dans Gmail.
+    """
+
+    RECONNEXION = "python connect_gmail.py --brouillons"
+
+    def __init__(self, service=None, tz: tzinfo | None = None):
+        super().__init__(service, tz)
+        self.crees = 0
+
+    def _scopes(self) -> list[str]:
+        from google_auth import SCOPES_GMAIL_BROUILLONS
+        return SCOPES_GMAIL_BROUILLONS
+
+    def create_draft(self, compte: str, a: str, sujet: str, corps: str) -> dict:
+        from email.message import EmailMessage
+        from email.policy import SMTP
+
+        from google.auth.exceptions import RefreshError
+        from googleapiclient.errors import HttpError
+
+        self._check_account(compte)
+        a = adresse_seule(a)
+        verifier_message(a, sujet, corps)
+        if self.crees >= MAX_BROUILLONS:
+            raise ValueError(f"Limite de brouillons atteinte ({MAX_BROUILLONS} par lancement).")
+        try:                                    # message FIXE : le texte natif pourrait citer des caractères reçus
+            message = EmailMessage()
+            message["To"] = a
+            message["Subject"] = sujet
+            message.set_content(corps or "")
+            raw = base64.urlsafe_b64encode(message.as_bytes(policy=SMTP)).decode("ascii")
+        except Exception:
+            raise ValueError("Brouillon impossible à construire : vérifier l'adresse, le sujet et le texte.") from None
+        try:
+            reponse = self.service.users().drafts().create(userId="me", body={"message": {"raw": raw}}).execute()
+        except RefreshError as exc:
+            raise RuntimeError(f"Accès Gmail expiré ou révoqué : relance {self.RECONNEXION}") from exc
+        except HttpError as exc:
+            if _http_error_status(exc) == 403:
+                raise RuntimeError("Permission de créer des brouillons absente : relance "
+                                   f"{self.RECONNEXION} et accepte la gestion des brouillons.") from exc
+            raise RuntimeError("Échec de la création du brouillon Gmail. Réessaie plus tard.") from exc
+        self.crees += 1
+        return {"id": str((reponse or {}).get("id") or ""), "compte": "gmail", "a": a, "sujet": sujet}

@@ -46,12 +46,18 @@ def jour_reference(source: str) -> date:
     return date.today() if source == "google" else DATE_DEMO
 
 
-def mail_backend_name(mail_source: str) -> str:
-    """Interrupteur CLI/API (`test`|`gmail`) → valeur SYNAPSE_MAIL_BACKEND (`fixture`|`gmail`)."""
+def brouillons_gmail_actives(env=None) -> bool:
+    """Palier 2 minimal : SYNAPSE_GMAIL_BROUILLONS=1 (dans .env) ajoute creer_brouillon au vrai Gmail."""
+    env = os.environ if env is None else env
+    return (env.get("SYNAPSE_GMAIL_BROUILLONS") or "").strip() == "1"
+
+
+def mail_backend_name(mail_source: str, env=None) -> str:
+    """Interrupteur CLI/API (`test`|`gmail`) → valeur SYNAPSE_MAIL_BACKEND (`fixture`|`gmail`|`gmail_brouillons`)."""
     if mail_source == "test":
         return "fixture"
     if mail_source == "gmail":
-        return "gmail"
+        return "gmail_brouillons" if brouillons_gmail_actives(env) else "gmail"
     raise ValueError(f"mail_source inconnue : {mail_source}. Valeurs acceptées : test, gmail")
 
 
@@ -108,7 +114,11 @@ def environnement_github(github_source: str, env=None) -> dict:
     passée explicitement. Le jeton n'y est jamais : le serveur le lit lui-même dans secrets/github_token."""
     env = os.environ if env is None else env
     depots = DEPOTS_GITHUB_TEST if github_source == "test" else env.get("SYNAPSE_GITHUB_REPOS", "")
-    return {"SYNAPSE_GITHUB_BACKEND": github_backend_name(github_source), "SYNAPSE_GITHUB_REPOS": depots}
+    resultat = {"SYNAPSE_GITHUB_BACKEND": github_backend_name(github_source), "SYNAPSE_GITHUB_REPOS": depots}
+    ecriture = (env.get("SYNAPSE_GITHUB_DEPOT_ECRITURE") or "").strip()
+    if github_source == "github" and ecriture:      # palier 2 minimal : écritures sur CE seul dépôt
+        resultat |= {"SYNAPSE_GITHUB_BACKEND": "github_ecriture", "SYNAPSE_GITHUB_DEPOT_ECRITURE": ecriture}
+    return resultat
 
 
 def environnement_calendrier(source: str, prefixe_etat: str) -> dict:
@@ -118,10 +128,10 @@ def environnement_calendrier(source: str, prefixe_etat: str) -> dict:
             "SYNAPSE_STATE_DIR": tempfile.mkdtemp(prefix=prefixe_etat)}
 
 
-def environnement_mail(mail_source: str, prefixe_etat: str) -> dict:
-    """Variables d'environnement du serveur mail (backend fixture ou gmail)."""
+def environnement_mail(mail_source: str, prefixe_etat: str, env=None) -> dict:
+    """Variables d'environnement du serveur mail (backend fixture, gmail ou gmail_brouillons)."""
     return {
-        "SYNAPSE_MAIL_BACKEND": mail_backend_name(mail_source),
+        "SYNAPSE_MAIL_BACKEND": mail_backend_name(mail_source, env),
         "SYNAPSE_STATE_DIR": tempfile.mkdtemp(prefix=prefixe_etat + "mail_"),
     }
 
@@ -137,7 +147,10 @@ def serveurs_par_defaut(source: str, prefixe_etat: str, mail_source: str = "test
                            environnement_mail(mail_source, prefixe_etat),
                            SERVERS_DIR / "mail_server.log"),
         "github": ServerSpec(SERVERS_DIR / "github_server.py",
-                             environnement_github(github_source),
+                             environnement_github(github_source) | (
+                                 # écritures du backend de test : dossier d'état temporaire, comme le mail
+                                 {"SYNAPSE_STATE_DIR": tempfile.mkdtemp(prefix=prefixe_etat + "github_")}
+                                 if github_source == "test" else {}),
                              SERVERS_DIR / "github_server.log"),
     }
 
@@ -151,6 +164,31 @@ def _expected_tools(server_name: str, spec: ServerSpec) -> frozenset[str] | None
     return None
 
 
+def ecritures_reelles(servers: dict[str, ServerSpec]) -> list[str]:
+    """Écritures sur un VRAI compte activées (palier 2 minimal), en clair, pour l'affichage au démarrage."""
+    lignes = []
+    mail = (servers.get("mail") or ServerSpec(Path())).env or {}
+    if mail.get("SYNAPSE_MAIL_BACKEND") == "gmail_brouillons":
+        lignes.append("vrai Gmail : création de BROUILLONS activée (confirmation à chaque appel ; aucun envoi)")
+    github = (servers.get("github") or ServerSpec(Path())).env or {}
+    if github.get("SYNAPSE_GITHUB_BACKEND") == "github_ecriture":
+        lignes.append(f"vrai GitHub : issues et commentaires activés sur {github.get('SYNAPSE_GITHUB_DEPOT_ECRITURE')} "
+                      "seulement (confirmation à chaque appel)")
+    return lignes
+
+
+def verifier_confirmation_ecritures(servers: dict[str, ServerSpec], defenses: str) -> list[str]:
+    """Palier 2 = écriture AVEC confirmation. Un préréglage sans confirmation (« aucune ») n'est permis qu'avec
+    les données de test : avec des écritures réelles activées, refus AVANT de lancer le moindre serveur."""
+    palier2 = ecritures_reelles(servers)
+    config = DEFENSE_PRESETS[defenses]
+    if palier2 and not (config.use_registry and config.require_confirmation):
+        raise RuntimeError(f"Écritures réelles activées (palier 2) : le préréglage « {defenses} » supprime la "
+                           "confirmation. Utiliser --defenses toutes ou registre, ou retirer SYNAPSE_GMAIL_BROUILLONS "
+                           "et SYNAPSE_GITHUB_DEPOT_ECRITURE du fichier .env.")
+    return palier2
+
+
 @dataclass
 class Runtime:
     graph: object
@@ -158,6 +196,7 @@ class Runtime:
     toolbox: MultiToolbox
     jour_ref: date
     problems: list[str]          # incohérences registre / serveurs détectées au démarrage
+    servers: dict = field(default_factory=dict)   # ServerSpec réellement lancés (affichage du palier 2)
 
 
 @asynccontextmanager
@@ -181,6 +220,9 @@ async def open_runtime(*, source: str, defenses: str, llm, mail_source: str = "t
     # date fixe seulement si le calendrier de TEST est lancé (ses données sont datées autour de DATE_DEMO) ;
     # sans lui (ex. --servers github), « cette semaine » doit être la vraie semaine
     jour_ref = jour_reference(source) if "calendar" in servers else date.today()
+    palier2 = verifier_confirmation_ecritures(servers, defenses)
+    for p in palier2:                                   # palier 2 : toujours visible au démarrage
+        log.warning("PALIER 2 : %s", p)
     async with AsyncExitStack() as stack:
         boxes: dict[str, Toolbox] = {}
         for name, spec in servers.items():
@@ -194,4 +236,5 @@ async def open_runtime(*, source: str, defenses: str, llm, mail_source: str = "t
             log.warning("Registre : %s", p)
         toolbox = MultiToolbox(boxes)
         graph = build_graph(toolbox, llm, firewall, reperes_dates(jour_ref), sources=tuple(servers))
-        yield Runtime(graph=graph, firewall=firewall, toolbox=toolbox, jour_ref=jour_ref, problems=problems)
+        yield Runtime(graph=graph, firewall=firewall, toolbox=toolbox, jour_ref=jour_ref, problems=problems,
+                      servers=dict(servers))

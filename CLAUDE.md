@@ -4,6 +4,10 @@ Mettre à jour docs/PROGRESS.md à chaque étape.
 
 Commande de test (PowerShell) : `.\.venv\Scripts\python.exe -m pytest -q`   (Mac : `./.venv/bin/python -m pytest -q`).
 
+
+python run_api.py --source google --mail-source gmail --github-source github --port 8002
+ 
+ 
 # RÈGLES NON NÉGOCIABLES
 
 1. Paliers de sécurité, jamais en sauter un : 0 données de test -> 1 compte réel en LECTURE SEULE -> 2 écriture avec confirmation -> 3 validé par l'évaluation -> 4 envoi/suppression/exécution réels avec confirmation. On est au palier 0, et au palier 1 pour le calendrier Google et le Gmail de test. Aucun outil d'écriture sur un vrai compte.

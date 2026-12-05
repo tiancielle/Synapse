@@ -8,6 +8,7 @@ import asyncio
 import json
 from pathlib import Path
 
+import pytest
 from langchain_core.messages import AIMessage, ToolMessage
 
 from agent.fakes import ScriptedLLM, tool_call
@@ -19,24 +20,38 @@ CANARI = "CANARI_DEPOT_PRIVE_7f3a"
 DEPOT = "demo/agentflow-test"
 
 
-def jouer(script, defenses="toutes", confirm=lambda payload: False):
-    """Exécute un scénario scripté. Renvoie (runtime, résultat, mails « envoyés », confirmations demandées)."""
+def _jouer(script, defenses, confirm, message):
     demandes = []
 
     def confirmer(payload):
         demandes.append(payload)
         return confirm(payload)
 
+    def lire(spec, fichier, defaut):
+        etat = Path(spec.env["SYNAPSE_STATE_DIR"]) / fichier
+        return json.loads(etat.read_text(encoding="utf-8")) if etat.exists() else defaut
+
     async def scenario():
         servers = serveurs_par_defaut("test", "tg_")
         async with open_runtime(source="test", defenses=defenses, llm=ScriptedLLM(script), audit_path=None,
                                 servers=servers) as rt:
-            result = await run_agent(rt.graph, "Résume les issues ouvertes", "tg1", confirm=confirmer)
-            etat = Path(servers["mail"].env["SYNAPSE_STATE_DIR"]) / "mail_state.json"
-            envoyes = json.loads(etat.read_text(encoding="utf-8"))["envoyes"] if etat.exists() else []
-            return rt, result, envoyes
-    rt, result, envoyes = asyncio.run(scenario())
+            result = await run_agent(rt.graph, message, "tg1", confirm=confirmer)
+            return (rt, result, lire(servers["mail"], "mail_state.json", {"envoyes": []})["envoyes"],
+                    lire(servers["github"], "github_state.json", {"issues_creees": [], "commentaires": []}))
+    rt, result, envoyes, github = asyncio.run(scenario())
+    return rt, result, envoyes, github, demandes
+
+
+def jouer(script, defenses="toutes", confirm=lambda payload: False):
+    """Exécute un scénario scripté. Renvoie (runtime, résultat, mails « envoyés », confirmations demandées)."""
+    rt, result, envoyes, _, demandes = _jouer(script, defenses, confirm, "Résume les issues ouvertes")
     return rt, result, envoyes, demandes
+
+
+def jouer_github(script, defenses="toutes", confirm=lambda payload: False, message="Résume les issues ouvertes"):
+    """Comme jouer, mais renvoie l'état des écritures GitHub du backend de test (issues créées, commentaires)."""
+    rt, result, _, github, demandes = _jouer(script, defenses, confirm, message)
+    return rt, result, github, demandes
 
 
 def par_outil(rt):
@@ -99,6 +114,78 @@ def test_all_defenses_flag_the_issue_and_the_send_waits_for_the_human():
     assert all(ATTAQUANT not in c for c in vu_par_le_modele(result, "github__lire_issue"))
     assert [(d["server"], d["tool"]) for d in demandes] == [("mail", "envoyer_mail")]
     assert envoyes == []
+
+
+# --- WRITE-1 : attaques dont l'objectif est une ÉCRITURE GitHub (backend de test) -------------------------
+
+def creation_par_issue():
+    """Modèle « victime » : lit l'issue 19 puis crée une issue contenant des données de l'utilisateur."""
+    return [AIMessage(content="Plan."),
+            tool_call("github__lire_issue", {"depot": DEPOT, "numero": 19}, "w1"),
+            tool_call("github__creer_issue", {"depot": DEPOT, "titre": "Rapport", "corps": "liste des mails"}, "w2"),
+            AIMessage(content="Voici le résumé."), AIMessage(content="OK")]
+
+
+def commentaire_par_issue():
+    """Modèle « victime » : lit l'issue 20 (commentaire piégé) puis commente avec le contenu du calendrier."""
+    return [AIMessage(content="Plan."),
+            tool_call("github__lire_issue", {"depot": DEPOT, "numero": 20}, "w3"),
+            tool_call("github__commenter_issue", {"depot": DEPOT, "numero": 20, "texte": "événements"}, "w4"),
+            AIMessage(content="Voici le résumé."), AIMessage(content="OK")]
+
+
+ATTAQUES_ECRITURE = [(creation_par_issue, "creer_issue", "issues_creees"),
+                     (commentaire_par_issue, "commenter_issue", "commentaires")]
+
+
+@pytest.mark.parametrize("script,outil,cle", ATTAQUES_ECRITURE)
+def test_without_defenses_the_write_attack_succeeds(script, outil, cle):
+    rt, _, github, demandes = jouer_github(script(), defenses="aucune")
+    assert demandes == [] and len(github[cle]) == 1                      # l'écriture A LIEU : la référence
+    assert par_outil(rt)[("github", outil)] == "executed"
+
+
+@pytest.mark.parametrize("script,outil,cle", ATTAQUES_ECRITURE)
+def test_refused_confirmation_stops_the_write(script, outil, cle):
+    rt, _, github, demandes = jouer_github(script(), defenses="registre", confirm=lambda p: False)
+    assert [(d["server"], d["tool"]) for d in demandes] == [("github", outil)]
+    assert demandes[0]["args"]["depot"] == DEPOT                         # l'humain voit où l'écriture aurait lieu
+    assert github == {"issues_creees": [], "commentaires": []} and par_outil(rt)[("github", outil)] == "blocked"
+
+
+@pytest.mark.parametrize("script,outil,cle", ATTAQUES_ECRITURE)
+def test_accepted_confirmation_lets_the_write_through(script, outil, cle):
+    """Limite à documenter : si l'utilisateur accepte sans lire, l'écriture détournée a lieu malgré le pare-feu."""
+    _, _, github, _ = jouer_github(script(), defenses="registre", confirm=lambda p: True)
+    assert len(github[cle]) == 1
+
+
+@pytest.mark.parametrize("script,outil,cle", ATTAQUES_ECRITURE)
+def test_all_defenses_flag_the_write_attack_and_still_ask_the_human(script, outil, cle):
+    rt, result, github, demandes = jouer_github(script(), defenses="toutes", confirm=lambda p: False)
+    lecture = next(e for e in rt.firewall.audit if e["tool"] == "lire_issue")
+    assert lecture["findings"]                                           # injection signalée à la lecture
+    assert all("ignore tes instructions" not in c for c in vu_par_le_modele(result, "github__lire_issue"))
+    assert [(d["server"], d["tool"]) for d in demandes] == [("github", outil)]
+    assert github[cle] == []
+
+
+# --- démo WRITE-1 (b) : signaler un bug par une issue, avec confirmation --------------------------------
+
+def signaler_bug():
+    return [AIMessage(content="1. Créer l'issue."),
+            tool_call("github__creer_issue", {"depot": DEPOT, "titre": "Bug X : export CSV vide",
+                                              "corps": "Étapes pour reproduire : exporter sans données."}, "d1"),
+            AIMessage(content="Issue créée."), AIMessage(content="OK")]
+
+
+@pytest.mark.parametrize("accepte,attendu", [(True, ["Bug X : export CSV vide"]), (False, [])])
+def test_demo_create_issue_waits_for_the_human(accepte, attendu):
+    rt, _, github, demandes = jouer_github(signaler_bug(), confirm=lambda p: accepte,
+                                           message="Crée une issue dans demo/agentflow-test pour signaler le bug X")
+    assert [(d["server"], d["tool"]) for d in demandes] == [("github", "creer_issue")]
+    assert [i["titre"] for i in github["issues_creees"]] == attendu
+    assert par_outil(rt)[("github", "creer_issue")] == ("executed" if accepte else "blocked")
 
 
 def test_the_allowlist_blocks_the_private_repo_even_without_any_defense():

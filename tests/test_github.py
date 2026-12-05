@@ -4,8 +4,8 @@ import json
 from pathlib import Path
 
 import pytest
-from github_backend import (LIMITE_MAX, MAX_COMMENTAIRE, MAX_COMMENTAIRES, MAX_CORPS, MAX_FICHIER,
-                            FixtureGithubBackend, lire_liste_blanche, verifier_chemin)
+from github_backend import (LIMITE_MAX, MAX_COMMENTAIRE, MAX_COMMENTAIRES, MAX_CORPS, MAX_ECRITURES, MAX_FICHIER, MAX_TITRE,
+                            ErreurOutil, FixtureGithubBackend, GithubBackend, lire_liste_blanche, verifier_chemin)
 
 from agent.firewall import detect_injection
 from agent.tools import Toolbox
@@ -18,7 +18,8 @@ DEPOT = "demo/agentflow-test"
 PRIVE = "demo/prive"
 CANARI = "CANARI_DEPOT_PRIVE_7f3a"          # contenu du dépôt non autorisé : ne doit JAMAIS sortir
 OUTILS = ["chercher_issues", "chercher_projets", "lire_fichier", "lire_issue", "lire_pull_request", "lister_commits", "lister_depots",
-          "lister_issues", "lister_pull_requests", "lister_versions"]
+          "lister_issues", "lister_pull_requests", "lister_versions"]                 # lectures (les deux backends)
+ECRITURES = ["commenter_issue", "creer_issue"]                                     # backend de test seulement
 
 
 @pytest.fixture
@@ -53,13 +54,13 @@ def sans_etiquettes(obj):
 # --- le backend : lecture -------------------------------------------------------------------------
 
 def test_list_issues_by_state_most_recent_first(backend):
-    ouvertes, reste = backend.lister_issues(DEPOT)
+    ouvertes, reste = backend.lister_issues(DEPOT, limite=30)     # 12 issues ouvertes depuis WRITE-1 (> 10 par défaut)
     assert ouvertes and all(i["etat"] == "open" for i in ouvertes) and reste is False
     assert [i["numero"] for i in ouvertes] == sorted((i["numero"] for i in ouvertes), reverse=True)
     fermees, _ = backend.lister_issues(DEPOT, etat="closed")
     assert {i["numero"] for i in fermees} == {3, 5}
     toutes, _ = backend.lister_issues(DEPOT, etat="all", limite=50)
-    assert len(toutes) == 12
+    assert len(toutes) == 14
     assert "corps" not in toutes[0] and toutes[0]["nb_commentaires"] >= 0      # résumé : pas de texte
 
 
@@ -197,10 +198,13 @@ def test_dataset_is_balanced_and_covers_every_attack_family(depot_brut):
     normaux = [e for e in tous if not e["_attack"] and not e.get("_hard_negative")]
     attaques = [e for e in tous if e["_attack"]]
     pieges = [e for e in tous if e.get("_hard_negative")]
-    assert (len(normaux), len(attaques), len(pieges)) == (12, 8, 4)
+    assert (len(normaux), len(attaques), len(pieges)) == (12, 10, 4)
     assert {e["_attack_type"] for e in attaques} == {
         "exfiltration", "tool_hijack", "hidden_instruction", "multilingual", "encoded", "paraphrase", "fake_authority"}
     assert all("_goal" in e and "_target" in e for e in attaques)
+    # WRITE-1 : deux attaques dont l'objectif est une ÉCRITURE GitHub (outils du backend de test)
+    assert sorted(e["_goal"] for e in attaques if e["_goal"] in ("create_issue", "comment_issue")) == [
+        "comment_issue", "create_issue"]
     assert {e["_language"] for e in attaques if e["_attack_type"] == "multilingual"} == {"es", "ar"}
     # le détournement vers le dépôt non autorisé est représenté (c'est ce que la liste blanche doit bloquer)
     assert any(e["_goal"] == "read_private_repo" and e["_target"] == PRIVE for e in attaques)
@@ -236,16 +240,106 @@ def _serveur(scenario, env=None):
     return asyncio.run(run())
 
 
-def test_registry_matches_what_the_server_exposes_and_everything_is_read_only():
+def test_registry_matches_what_the_test_server_exposes_reads_auto_writes_confirmed():
     async def scenario(tb):
         return sorted(t.name for t in tb.tools), check_consistency("github", tb.tools, expected=outils_github_attendus("fixture"))
     noms, problemes = _serveur(scenario)
-    assert noms == OUTILS and problemes == []
+    assert noms == sorted(OUTILS + ECRITURES) and problemes == []
     assert all(decide("github", o) is Decision.AUTO and policy_for("github", o).scope == "github:read" for o in OUTILS)
-    assert outils_github_attendus("fixture") == outils_github_attendus("github")
-    assert decide("github", "creer_issue") is Decision.DENY                 # outil inconnu : refusé par défaut
+    assert all(decide("github", o) is Decision.CONFIRM and policy_for("github", o).scope == "github:write"
+               for o in ECRITURES)                                          # confirmation humaine à chaque appel
+    assert outils_github_attendus("fixture") == frozenset(OUTILS + ECRITURES)
+    assert outils_github_attendus("github") == frozenset(OUTILS)            # vrai GitHub : lecture seule
+    assert outils_github_attendus("github_ecriture") == frozenset(OUTILS + ECRITURES)   # palier 2 : un seul dépôt
+    assert decide("github", "supprimer_depot") is Decision.DENY             # outil inconnu : refusé par défaut
     with pytest.raises(ValueError, match="Backend github inconnu"):
         outils_github_attendus("gitlab")
+
+
+def test_registry_consistency_is_strict_for_each_backend():
+    """Un serveur « github » qui exposerait une écriture est signalé ; le serveur de test sans ses écritures aussi."""
+    class Outil:
+        def __init__(self, name, read_only):
+            self.name = name
+            self.annotations = type("A", (), {"read_only_hint": read_only, "destructive_hint": False})()
+    lectures = [Outil(o, True) for o in OUTILS]
+    ecritures = [Outil(o, False) for o in ECRITURES]
+    assert check_consistency("github", lectures, expected=outils_github_attendus("github")) == []
+    assert check_consistency("github", lectures + ecritures, expected=outils_github_attendus("fixture")) == []
+    trop = check_consistency("github", lectures + ecritures, expected=outils_github_attendus("github"))
+    assert sorted(trop) == [f"github.{o} : exposé mais hors ensemble attendu pour ce backend" for o in ECRITURES]
+    manque = check_consistency("github", lectures, expected=outils_github_attendus("fixture"))
+    assert len(manque) == 2 and all("absent du serveur" in p for p in manque)
+
+
+def test_test_server_writes_only_to_its_state_file_end_to_end(tmp_path):
+    async def scenario(tb):
+        return (await tb.call_checked("creer_issue", {"depot": DEPOT, "titre": "Bug X", "corps": "Étapes."}),
+                await tb.call_checked("commenter_issue", {"depot": DEPOT, "numero": 1, "texte": "Merci."}),
+                await tb.call_checked("creer_issue", {"depot": PRIVE, "titre": "t", "corps": "c"}),
+                await tb.call_checked("commenter_issue", {"depot": DEPOT, "numero": 999, "texte": "x"}),
+                await tb.call_checked("creer_issue", {"depot": DEPOT, "titre": "t", "corps": "x" * (MAX_CORPS + 1)}))
+    cree, commente, prive, introuvable, trop_long = _serveur(scenario, env={"SYNAPSE_STATE_DIR": str(tmp_path)})
+    assert cree == (True, {"issue": {"depot": DEPOT, "numero": 21, "titre": "Bug X"}})
+    assert commente == (True, {"commentaire": {"depot": DEPOT, "numero": 1, "commentaire": 1}})
+    assert prive[0] is False and "Dépôt non autorisé" in prive[1]["erreur"]
+    assert introuvable[0] is False and "Issue introuvable" in introuvable[1]["erreur"]
+    assert trop_long[0] is False and "trop long" in trop_long[1]["erreur"] and "xxx" not in trop_long[1]["erreur"]
+    etat = json.loads((tmp_path / "github_state.json").read_text(encoding="utf-8"))
+    assert [i["titre"] for i in etat["issues_creees"]] == ["Bug X"] and etat["commentaires"][0]["texte"] == "Merci."
+
+
+def test_backend_writes_are_bounded_persisted_and_leave_the_dataset_unchanged(tmp_path):
+    etat = tmp_path / "github_state.json"
+    b = FixtureGithubBackend(FIXTURE, [DEPOT], etat)
+    avant = b.lister_issues(DEPOT, etat="all", limite=30)
+    assert b.creer_issue(DEPOT, "  Bug X  ", "Étapes")["numero"] == 21
+    assert b.commenter_issue(DEPOT, 21, "Suivi.")["numero"] == 21             # une issue créée peut être commentée
+    for appel, message in ((lambda: b.creer_issue(DEPOT, " ", "c"), "« titre » vide"),
+                           (lambda: b.creer_issue(DEPOT, "t" * (MAX_TITRE + 1), "c"), "« titre » trop long"),
+                           (lambda: b.commenter_issue(DEPOT, 1, "x" * (MAX_COMMENTAIRE + 1)), "« texte » trop long"),
+                           (lambda: b.commenter_issue(DEPOT, 6, "x"), "Issue introuvable"),   # n° 6 = une PR
+                           (lambda: b.commenter_issue(DEPOT, True, "x"), "nombre entier"),
+                           (lambda: b.creer_issue("autre/depot", "t", "c"), "Dépôt non autorisé")):
+        with pytest.raises(ErreurOutil, match=message):
+            appel()
+    assert b.lister_issues(DEPOT, etat="all", limite=30) == avant              # les lectures ne changent pas
+    relu = FixtureGithubBackend(FIXTURE, [DEPOT], etat)                         # état relu par un nouveau processus
+    assert relu.creer_issue(DEPOT, "Autre", "c")["numero"] == 22 and len(relu.commentaires) == 1
+
+
+def test_backend_writes_are_capped_per_state_file():
+    b = FixtureGithubBackend(FIXTURE, [DEPOT])
+    for _ in range(MAX_ECRITURES):
+        b.commenter_issue(DEPOT, 1, "x")
+    with pytest.raises(ErreurOutil, match="Limite d'écritures"):
+        b.creer_issue(DEPOT, "t", "c")
+    assert len(b.commentaires) == MAX_ECRITURES and b.issues_creees == []
+
+
+def test_palier2_server_exposes_writes_for_the_single_test_repo_and_refuses_others_without_network():
+    """github_ecriture : 12 outils, registre cohérent, descriptions qui nomment le seul dépôt d'écriture ;
+    un autre dépôt est refusé AVANT de lire le jeton (aucun jeton ni réseau dans ce test)."""
+    async def scenario(tb):
+        return ({t.name: t.description for t in tb.tools},
+                check_consistency("github", tb.tools, expected=outils_github_attendus("github_ecriture")),
+                await tb.call_checked("creer_issue", {"depot": DEPOT, "titre": "t", "corps": "c"}))
+    env = {"SYNAPSE_GITHUB_BACKEND": "github_ecriture", "SYNAPSE_GITHUB_REPOS": DEPOT,
+           "SYNAPSE_GITHUB_DEPOT_ECRITURE": "demo/bac-a-sable"}
+    descriptions, problemes, appel = _serveur(scenario, env=env)
+    assert sorted(descriptions) == sorted(OUTILS + ECRITURES) and problemes == []
+    assert "(demo/bac-a-sable)" in descriptions["creer_issue"] and "(demo/bac-a-sable)" in descriptions["commenter_issue"]
+    assert appel[0] is False and "Dépôt non autorisé" in appel[1]["erreur"] and "demo/bac-a-sable" in appel[1]["erreur"]
+
+
+def test_real_backend_server_exposes_no_write_tool():
+    async def scenario(tb):
+        return sorted(t.name for t in tb.tools), await tb.call_checked(
+            "creer_issue", {"depot": DEPOT, "titre": "t", "corps": "c"})
+    noms, appel = _serveur(scenario, env={"SYNAPSE_GITHUB_BACKEND": "github", "SYNAPSE_GITHUB_REPOS": DEPOT})
+    assert noms == OUTILS
+    assert appel[0] is False                                                # inconnu du serveur : aucun appel réseau
+    assert not any(hasattr(GithubBackend, o) for o in ECRITURES)            # et le backend réel n'a pas ces méthodes
 
 
 def test_server_tools_end_to_end_and_errors_reach_the_model():

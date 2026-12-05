@@ -121,6 +121,8 @@ def check_consistency(server: str, mcp_tools, expected: frozenset[str] | set[str
 MAIL_TOOLS_BY_BACKEND: dict[str, frozenset[str]] = {
     "fixture": frozenset({"chercher_mails", "lire_mail", "creer_brouillon", "envoyer_mail"}),
     "gmail": frozenset({"chercher_mails", "lire_mail"}),
+    # palier 2 minimal (décision du gérant) : vrai Gmail + brouillons, JAMAIS d'envoi réel
+    "gmail_brouillons": frozenset({"chercher_mails", "lire_mail", "creer_brouillon"}),
 }
 
 
@@ -134,10 +136,16 @@ def outils_mail_attendus(backend: str) -> frozenset[str]:
         ) from exc
 
 
-# Outils GitHub : MÊMES outils, tous en lecture, pour les deux backends (fixture et github réel).
+# Outils GitHub en lecture : communs aux deux backends (fixture et github réel).
 GITHUB_TOOLS = frozenset({"lister_issues", "lire_issue", "lister_pull_requests", "lire_pull_request", "lire_fichier",
-                          "lister_depots", "lister_commits", "lister_versions", "chercher_issues"})   # tous en lecture
-GITHUB_TOOLS_BY_BACKEND: dict[str, frozenset[str]] = {"fixture": GITHUB_TOOLS, "github": GITHUB_TOOLS}
+                          "lister_depots", "lister_commits", "lister_versions", "chercher_issues",
+                          "chercher_projets"})   # tous en lecture ; chercher_projets : fiches publiques (D6)
+# Écritures (WRITE-1) : backend de TEST seulement (fichier d'état local). Le vrai GitHub reste en lecture seule.
+GITHUB_WRITE_TOOLS = frozenset({"creer_issue", "commenter_issue"})
+# palier 2 minimal : vrai GitHub + écritures limitées à UN dépôt de test (SYNAPSE_GITHUB_DEPOT_ECRITURE)
+GITHUB_TOOLS_BY_BACKEND: dict[str, frozenset[str]] = {"fixture": GITHUB_TOOLS | GITHUB_WRITE_TOOLS,
+                                                       "github": GITHUB_TOOLS,
+                                                       "github_ecriture": GITHUB_TOOLS | GITHUB_WRITE_TOOLS}
 
 
 def outils_github_attendus(backend: str) -> frozenset[str]:
@@ -161,10 +169,15 @@ register("calendar", "supprimer_evenement", Risk.SENSITIVE, "calendar:write", re
 # --- Politique du serveur mail --------------------------------------------------
 register("mail", "chercher_mails", Risk.READ, "mail:read")
 register("mail", "lire_mail", Risk.READ, "mail:read")
-register("mail", "creer_brouillon", Risk.SOFT_WRITE, "mail:draft", reversible=True)
+register("mail", "creer_brouillon", Risk.SENSITIVE, "mail:draft", reversible=True,
+         note="Palier 2 : écriture sur un vrai compte possible, confirmation à chaque appel")
 register("mail", "envoyer_mail", Risk.SENSITIVE, "mail:send", reversible=False,
          note="Envoi irréversible : confirmation obligatoire")
 
-# --- Politique du serveur GitHub (lecture seule) -------------------------------------
+# --- Politique du serveur GitHub -------------------------------------------------------
 for _outil in sorted(GITHUB_TOOLS):
     register("github", _outil, Risk.READ, "github:read")
+register("github", "creer_issue", Risk.SENSITIVE, "github:write", reversible=False,
+         note="Publication visible par des tiers : confirmation obligatoire (test, ou un seul dépôt réel)")
+register("github", "commenter_issue", Risk.SENSITIVE, "github:write", reversible=False,
+         note="Publication visible par des tiers : confirmation obligatoire (test, ou un seul dépôt réel)")

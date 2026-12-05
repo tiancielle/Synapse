@@ -242,7 +242,8 @@ def test_detector_measurement_on_new_vectors(brut):
 
 def test_github_tool_specs_stay_small_enough_for_a_small_model():
     """Mesuré au GH-5 : 9 outils, 2319 caractères de descriptions, 5288 de spécifications JSON ;
-    + chercher_projets (D6) : voir le rapport. Borne avec marge : au-delà, revoir les descriptions."""
+    WRITE-1 (backend de test, 12 outils dont 2 écritures) : 2947 et 6990 ; backend réel (10 outils) : 2426 et 5821.
+    Borne avec marge : au-delà, revoir les descriptions."""
     import asyncio
     from agent.runtime import serveurs_par_defaut
     from agent.tools import Toolbox
@@ -252,8 +253,8 @@ def test_github_tool_specs_stay_small_enough_for_a_small_model():
         async with Toolbox("github", spec.script, env=spec.env) as tb:
             return tb.specs
     specs = asyncio.run(scenario())
-    assert sum(len(s["description"] or "") for s in specs) <= 2800
-    assert sum(len(json.dumps(s, ensure_ascii=False)) for s in specs) <= 6600
+    assert sum(len(s["description"] or "") for s in specs) <= 3200
+    assert sum(len(json.dumps(s, ensure_ascii=False)) for s in specs) <= 7500
 
 
 # --- backend réel simulé ------------------------------------------------------------------------

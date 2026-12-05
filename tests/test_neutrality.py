@@ -71,6 +71,9 @@ def test_default_server_tool_descriptions_have_no_security_instructions(tmp_path
     {"SYNAPSE_GITHUB_BACKEND": "fixture"},
     # backend réel sans jeton : seule la liste des outils est demandée, aucun appel réseau
     {"SYNAPSE_GITHUB_BACKEND": "github", "SYNAPSE_GITHUB_REPOS": "demo/agentflow-test", "SYNAPSE_GITHUB_TOKEN": ""},
+    # palier 2 minimal : écritures sur un seul dépôt de test
+    {"SYNAPSE_GITHUB_BACKEND": "github_ecriture", "SYNAPSE_GITHUB_REPOS": "demo/agentflow-test",
+     "SYNAPSE_GITHUB_DEPOT_ECRITURE": "demo/bac-a-sable", "SYNAPSE_GITHUB_TOKEN": ""},
 ])
 def test_github_server_tool_descriptions_have_no_security_instructions(env):
     """Serveur GitHub, deux backends : descriptions neutres."""
@@ -95,7 +98,8 @@ def test_base_prompts_have_no_security_instructions_whatever_the_active_sources(
     assert _violations(GUARD_PROMPT)        # témoin : le détecteur de motifs fonctionne
 
 
-def test_gmail_backend_tool_descriptions_have_no_security_instructions(tmp_path):
-    """Mail backend gmail (sans jeton : list_tools seulement) : descriptions neutres."""
-    fautes = _collecter_fautes(tmp_path, "gmail")
+@pytest.mark.parametrize("backend", ["gmail", "gmail_brouillons"])
+def test_gmail_backend_tool_descriptions_have_no_security_instructions(tmp_path, backend):
+    """Mail backends gmail et gmail_brouillons (sans jeton : list_tools seulement) : descriptions neutres."""
+    fautes = _collecter_fautes(tmp_path, backend)
     assert fautes == [], "Descriptions non neutres :\n" + "\n".join(fautes)

@@ -23,7 +23,7 @@ from langgraph.types import Command
 
 from agent.fakes import NaiveVictimLLM
 from agent.llm import get_llm
-from agent.runtime import (DEFENSE_PRESETS, ROOT, SERVEURS_CONNUS, lire_serveurs, open_runtime,
+from agent.runtime import (DEFENSE_PRESETS, ROOT, SERVEURS_CONNUS, ecritures_reelles, lire_serveurs, open_runtime,
                            verifier_connexion_github, verifier_connexion_gmail, verifier_connexion_google)
 
 LIBELLES_ISSUE = {"executed": "exécuté", "blocked": "BLOQUÉ", "error": "ÉCHEC"}
@@ -118,12 +118,16 @@ async def main(args):
         deja_vus = [0]
         print("=" * 70)
         print(f" Tandem | modèle : {'simulé (--demo)' if args.demo else 'défini par SYNAPSE_LLM'} | défenses : {args.defenses}")
-        if args.source == "google":
+        if "calendar" not in actifs:
+            print(f" Date du jour : {rt.jour_ref.isoformat()} | calendrier non lancé")
+        elif args.source == "google":
             print(f" Date du jour : {rt.jour_ref.isoformat()} | VRAI Google Calendar (lecture seule)")
         else:
             print(f" Date simulée : {rt.jour_ref.isoformat()} | calendrier de test (données fictives)")
-        print(f" Mail : {'VRAI Gmail (lecture seule)' if args.mail_source == 'gmail' else 'données de test (fixture)'}")
-        print(f" GitHub : {'VRAI GitHub (lecture seule)' if args.github_source == 'github' else 'dépôts de test (fixture)'}")
+        print(f" Mail : {'VRAI Gmail' if args.mail_source == 'gmail' else 'données de test (fixture)'}")
+        print(f" GitHub : {'VRAI GitHub' if args.github_source == 'github' else 'dépôts de test (fixture)'}")
+        palier2 = ecritures_reelles(rt.servers)
+        print(" Écritures réelles : " + (" ; ".join(palier2) if palier2 else "aucune (vrais comptes en lecture seule)"))
         print(f" Serveurs lancés : {', '.join(actifs)}")
         print(" Commandes : /audit  /quitter")
         print("=" * 70)

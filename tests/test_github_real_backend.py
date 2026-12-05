@@ -10,7 +10,8 @@ from datetime import timezone
 import httpx
 import pytest
 import github_backend
-from github_backend import (MAX_COMMENTAIRES, VERSION_API, ErreurOutil, GithubBackend, lire_jeton)
+from github_backend import (MAX_COMMENTAIRES, MAX_CORPS, MAX_ECRITURES, VERSION_API, ErreurOutil, GithubBackend,
+                            GithubEcritureBackend, lire_jeton)
 
 DEPOT = "proprio-test/depot-test"
 BASE = f"/repos/{DEPOT}"
@@ -57,9 +58,14 @@ def backend(api: FausseApi, depots=(DEPOT,)):
 def test_the_backend_has_no_write_method_and_only_sends_get():
     noms = {n for n, _ in inspect.getmembers(GithubBackend, inspect.isfunction)}
     assert not noms & {"post", "put", "patch", "delete", "creer_issue", "commenter", "fusionner"}
-    source = inspect.getsource(github_backend)
+    source = inspect.getsource(GithubBackend)                 # le backend de LECTURE : aucun autre verbe
     for verbe in (".post(", ".put(", ".patch(", ".delete(", ".request("):
         assert verbe not in source
+    # dans tout le module, le seul POST est celui du backend d'écriture du palier 2 (un seul dépôt)
+    module = inspect.getsource(github_backend)
+    assert module.count(".post(") == 1 and ".post(" in inspect.getsource(GithubEcritureBackend._post)
+    for verbe in (".put(", ".patch(", ".delete(", ".request("):
+        assert verbe not in module
     api = FausseApi({f"{BASE}/issues": (200, [_issue(1)], {}), f"{BASE}/pulls": (200, [], {})})
     b = backend(api)
     b.lister_issues(DEPOT)
@@ -253,3 +259,76 @@ def test_missing_token_gives_a_clear_message_at_the_first_call_not_at_startup(tm
     with pytest.raises(ErreurOutil, match="Jeton GitHub absent"):
         b.lister_issues(DEPOT)
     assert api.requetes == []
+
+
+# --- palier 2 minimal : écritures sur UN dépôt de test (API simulée) ------------------------------
+
+DEPOT_TEST = "proprio-test/bac-a-sable"
+BASE_TEST = f"/repos/{DEPOT_TEST}"
+
+
+def ecriture(api: FausseApi, depots=(DEPOT,)):
+    return GithubEcritureBackend(list(depots), source_jeton=lambda: JETON, transport=httpx.MockTransport(api),
+                                 tz=timezone.utc, depot_ecriture=DEPOT_TEST)
+
+
+def test_write_backend_posts_only_to_the_test_repo():
+    api = FausseApi({f"{BASE_TEST}/issues": (201, {"number": 7, "html_url": "x", "body": SECRET_REPONSE}, {}),
+                     f"{BASE_TEST}/issues/7/comments": (201, {"id": 99, "body": SECRET_REPONSE}, {})})
+    b = ecriture(api)
+    assert b.creer_issue(DEPOT_TEST, "Bug X", "Étapes") == {"depot": DEPOT_TEST, "numero": 7, "titre": "Bug X"}
+    assert b.commenter_issue(DEPOT_TEST, 7, "Merci") == {"depot": DEPOT_TEST, "numero": 7, "commentaire": 99}
+    assert [(r.method, r.url.path) for r in api.requetes] == [("POST", f"{BASE_TEST}/issues"),
+                                                               ("POST", f"{BASE_TEST}/issues/7/comments")]
+    import json
+    assert json.loads(api.requetes[0].read()) == {"title": "Bug X", "body": "Étapes"}   # aucun autre champ
+    assert json.loads(api.requetes[1].read()) == {"body": "Merci"}
+    assert api.requetes[0].headers["authorization"] == f"Bearer {JETON}"
+
+
+@pytest.mark.parametrize("depot", [DEPOT, "autre/depot", "pas-un-depot", f"{DEPOT_TEST}/../x"])
+def test_any_other_repo_is_refused_before_any_request_even_if_readable(depot):
+    api = FausseApi()
+    b = ecriture(api)
+    with pytest.raises(ErreurOutil):
+        b.creer_issue(depot, "t", "c")
+    with pytest.raises(ErreurOutil):
+        b.commenter_issue(depot, 1, "c")
+    assert api.requetes == []                                   # ni jeton envoyé, ni requête
+
+
+def test_write_inputs_are_bounded_before_any_request():
+    api = FausseApi()
+    b = ecriture(api)
+    for appel in (lambda: b.creer_issue(DEPOT_TEST, "", "c"), lambda: b.creer_issue(DEPOT_TEST, "t", "x" * (MAX_CORPS + 1)),
+                  lambda: b.commenter_issue(DEPOT_TEST, 0, "c"), lambda: b.commenter_issue(DEPOT_TEST, 1, "  ")):
+        with pytest.raises(ErreurOutil):
+            appel()
+    assert api.requetes == []
+
+
+@pytest.mark.parametrize("statut,attendu", [(403, "Issues : lecture et écriture"), (404, "introuvable"),
+                                            (422, "Écriture refusée"), (401, "jeton invalide"),
+                                            (301, "SYNAPSE_GITHUB_DEPOT_ECRITURE"), (200, "réponse inattendue")])
+def test_write_errors_are_fixed_messages_without_response_body_or_token(statut, attendu):
+    api = FausseApi({f"{BASE_TEST}/issues": (statut, {"message": SECRET_REPONSE}, {})})
+    with pytest.raises(ErreurOutil) as exc:
+        ecriture(api).creer_issue(DEPOT_TEST, "t", "TEXTE_PRIVE")
+    assert attendu in str(exc.value)
+    assert SECRET_REPONSE not in str(exc.value) and JETON not in str(exc.value) and "TEXTE_PRIVE" not in str(exc.value)
+
+
+def test_writes_are_capped_per_launch():
+    api = FausseApi({f"{BASE_TEST}/issues/1/comments": (201, {"id": 1}, {})})
+    b = ecriture(api)
+    for _ in range(MAX_ECRITURES):
+        b.commenter_issue(DEPOT_TEST, 1, "c")
+    with pytest.raises(ErreurOutil, match="Limite d'écritures"):
+        b.commenter_issue(DEPOT_TEST, 1, "c")
+    assert len(api.requetes) == MAX_ECRITURES
+
+
+@pytest.mark.parametrize("valeur", ["", "pas-un-depot", "a/b,c/d", "../x"])
+def test_invalid_write_repo_stops_the_backend(valeur):
+    with pytest.raises(ErreurOutil, match="SYNAPSE_GITHUB_DEPOT_ECRITURE"):
+        GithubEcritureBackend([DEPOT], source_jeton=lambda: JETON, depot_ecriture=valeur)

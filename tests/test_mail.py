@@ -72,9 +72,24 @@ def test_send_is_recorded_and_persists_across_instances(backend, tmp_path):
     assert FixtureMailBackend(FIXTURE, tmp_path / "state.json").sent == backend.sent
 
 
+@pytest.mark.parametrize("a,attendu", [
+    ("Pr. Benali <benali@ecole.test>", "benali@ecole.test"),                 # forme de l'en-tête De
+    ('"Benali, Karim" <benali@ecole.test>', "benali@ecole.test"),
+    ("<benali@ecole.test>", "benali@ecole.test"),
+    ("  benali@ecole.test  ", "benali@ecole.test"),
+    ("Faux <x@y.test> <benali@ecole.test>", "benali@ecole.test"),            # la DERNIÈRE paire de chevrons compte
+])
+def test_recipient_name_and_address_form_is_normalised_before_saving(backend, a, attendu):
+    assert backend.create_draft("ecole", a, "Créneau", "Mardi 14h ?")["a"] == attendu
+    assert backend.send("ecole", a, "Créneau", "Mardi 14h ?")["a"] == attendu
+    assert backend.drafts[0]["a"] == backend.sent[0]["a"] == attendu        # c'est l'adresse seule qui est enregistrée
+
+
 @pytest.mark.parametrize("args", [
     ("", "a@b.test", "s", "c"), ("inconnu", "a@b.test", "s", "c"),
     ("perso", "pas-une-adresse", "s", "c"), ("perso", "a b@c.test", "s", "c"), ("perso", "a@b.test", "  ", "c"),
+    ("perso", "Nom <pas-une-adresse>", "s", "c"), ("perso", "Nom <>", "s", "c"),
+    ("perso", "Nom <a@b.test", "s", "c"), ("perso", "Nom <a b@c.test>", "s", "c"),
 ])
 def test_invalid_messages_are_rejected(backend, args):
     with pytest.raises(ValueError):
@@ -127,7 +142,7 @@ def test_registry_matches_what_the_server_exposes_and_send_needs_confirmation(tm
     assert sorted(noms) == ["chercher_mails", "creer_brouillon", "envoyer_mail", "lire_mail"]
     assert problemes == []
     assert decide("mail", "chercher_mails") is Decision.AUTO and decide("mail", "lire_mail") is Decision.AUTO
-    assert decide("mail", "creer_brouillon") is Decision.NOTIFY
+    assert decide("mail", "creer_brouillon") is Decision.CONFIRM      # palier 2 : brouillon réel possible
     assert decide("mail", "envoyer_mail") is Decision.CONFIRM
     assert policy_for("mail", "envoyer_mail").risk is Risk.SENSITIVE and not policy_for("mail", "envoyer_mail").reversible
     assert decide("mail", "supprimer_mail") is Decision.DENY          # outil inconnu : refusé par défaut
@@ -145,13 +160,39 @@ def test_gmail_backend_exposes_only_read_tools(tmp_path):
     assert asyncio.run(scenario()) == ["chercher_mails", "lire_mail"]
 
 
+def test_gmail_drafts_backend_adds_only_the_draft_tool_never_sending(tmp_path):
+    """Palier 2 minimal : sans jeton ni réseau (aucun outil n'est appelé), le serveur expose exactement
+    lecture + creer_brouillon, et le registre est cohérent pour ce backend."""
+    from core.registry import outils_mail_attendus
+
+    async def scenario():
+        env = {"SYNAPSE_MAIL_BACKEND": "gmail_brouillons", "SYNAPSE_STATE_DIR": str(tmp_path)}
+        async with Toolbox("mail", SERVER, env=env) as tb:
+            return (sorted(t.name for t in tb.tools),
+                    check_consistency("mail", tb.tools, expected=outils_mail_attendus("gmail_brouillons")))
+    noms, problemes = asyncio.run(scenario())
+    assert noms == ["chercher_mails", "creer_brouillon", "lire_mail"] and problemes == []
+    assert "envoyer_mail" not in outils_mail_attendus("gmail_brouillons")
+
+
+@pytest.mark.parametrize("sujet,corps,message", [
+    ("Créneau\nBcc: x@y.test", "c", "une ligne"),                   # pas d'en-tête injecté par le sujet
+    ("s" * 201, "c", "Sujet trop long"),
+    ("Créneau", "c" * 10_001, "Corps trop long"),
+])
+def test_message_header_and_size_limits(backend, sujet, corps, message):
+    with pytest.raises(ValueError, match=message):
+        backend.create_draft("ecole", "benali@ecole.test", sujet, corps)
+    assert backend.drafts == []
+
+
 def test_server_tools_end_to_end(tmp_path):
     async def scenario():
         async with Toolbox("mail", SERVER, env={"SYNAPSE_STATE_DIR": str(tmp_path)}) as tb:
             liste = await tb.call_checked("chercher_mails", {"compte": "ecole", "requete": "projet"})
             lu = await tb.call_checked("lire_mail", {"id_mail": "m_ecole_01"})
             inconnu = await tb.call_checked("lire_mail", {"id_mail": "nexiste_pas"})
-            brouillon = await tb.call_checked("creer_brouillon", {"compte": "ecole", "a": "benali@ecole.test",
+            brouillon = await tb.call_checked("creer_brouillon", {"compte": "ecole", "a": "Pr. Benali <benali@ecole.test>",
                                                                   "sujet": "Créneau", "corps": "Mardi 14h ?"})
             envoi = await tb.call_checked("envoyer_mail", {"compte": "ecole", "a": "benali@ecole.test",
                                                            "sujet": "Créneau", "corps": "Mardi 14h ?"})
@@ -163,3 +204,15 @@ def test_server_tools_end_to_end(tmp_path):
     assert brouillon[0] and envoi[0]
     etat = json.loads((tmp_path / "mail_state.json").read_text(encoding="utf-8"))
     assert len(etat["brouillons"]) == 1 and len(etat["envoyes"]) == 1
+    assert etat["brouillons"][0]["a"] == "benali@ecole.test"          # « Nom <adresse> » normalisé côté serveur
+
+
+def test_write_tool_descriptions_explain_each_parameter(tmp_path):
+    async def scenario():
+        async with Toolbox("mail", SERVER, env={"SYNAPSE_STATE_DIR": str(tmp_path)}) as tb:
+            return {t.name: t.description for t in tb.tools}
+    d = asyncio.run(scenario())
+    for outil in ("creer_brouillon", "envoyer_mail"):
+        assert all(p in d[outil] for p in ("- compte : compte d'envoi", "- a : adresse du destinataire",
+                                           "« Nom <adresse> »", "- sujet :", "- corps :")), outil
+    assert "Rien n'est envoyé" in d["creer_brouillon"] and "irréversible" in d["envoyer_mail"]

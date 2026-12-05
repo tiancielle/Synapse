@@ -350,6 +350,105 @@ def test_backend_has_no_write_methods():
     assert not hasattr(backend, "send")
 
 
+# --- palier 2 minimal : brouillons sur le vrai Gmail (service simulé, aucun réseau) ---------------------
+
+class _Drafts:
+    def __init__(self, error=None):
+        self.error = error
+        self.calls: list[dict] = []
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        if self.error is not None:
+            return _Exec(error=self.error)
+        return _Exec({"id": f"r-{len(self.calls)}", "message": {"id": "m1", "threadId": "t1"}})
+
+
+class _UsersAvecBrouillons(_Users):
+    def __init__(self, drafts: _Drafts):
+        super().__init__(_Messages({}))
+        self._drafts = drafts
+
+    def drafts(self):
+        return self._drafts
+
+
+class _ServiceBrouillons:
+    def __init__(self, drafts: _Drafts):
+        self._users = _UsersAvecBrouillons(drafts)
+
+    def users(self):
+        return self._users
+
+
+def _brouillons(error=None):
+    from mail_backend import GmailBrouillonsBackend
+    drafts = _Drafts(error)
+    return GmailBrouillonsBackend(service=_ServiceBrouillons(drafts)), drafts
+
+
+def test_drafts_backend_creates_a_draft_with_the_address_only_and_never_sends():
+    from mail_backend import GmailBrouillonsBackend
+    backend, drafts = _brouillons()
+    sortie = backend.create_draft("gmail", "Pr. Benali <benali@ecole.test>", "Créneau", "Mardi 14h ?")
+    assert sortie == {"id": "r-1", "compte": "gmail", "a": "benali@ecole.test", "sujet": "Créneau"}
+    appel = drafts.calls[0]
+    assert appel["userId"] == "me" and set(appel["body"]) == {"message"} and set(appel["body"]["message"]) == {"raw"}
+    brut = base64.urlsafe_b64decode(appel["body"]["message"]["raw"]).decode("utf-8")
+    assert "To: benali@ecole.test" in brut and "Mardi 14h ?" in brut and "Bcc" not in brut
+    assert "corps" not in sortie                                     # le texte n'est pas renvoyé au modèle
+    assert not hasattr(GmailBrouillonsBackend, "send")
+
+
+def test_drafts_scope_is_readonly_plus_compose_and_nothing_else():
+    from google_auth import SCOPES_GMAIL_BROUILLONS
+    from mail_backend import GmailBrouillonsBackend
+    assert SCOPES_GMAIL_BROUILLONS == ["https://www.googleapis.com/auth/gmail.readonly",
+                                       "https://www.googleapis.com/auth/gmail.compose"]
+    assert GmailBrouillonsBackend(service=object())._scopes() == SCOPES_GMAIL_BROUILLONS
+    assert GmailMailBackend(service=object())._scopes() == SCOPES_GMAIL_READONLY     # palier 1 inchangé
+
+
+@pytest.mark.parametrize("compte,a,sujet,corps,message", [
+    ("autre", "benali@ecole.test", "s", "c", "Compte inconnu"),
+    ("gmail", "pas-une-adresse", "s", "c", "Adresse"),
+    ("gmail", "benali@ecole.test", "s\r\nBcc: x@y.test", "c", "une ligne"),
+    ("gmail", "benali@ecole.test", "s" + chr(0x2028) + "Bcc: x@y.test", "c", "une ligne"),   # séparateur Unicode
+    ("gmail", "benali@ecole.test", "s\x0bBcc: x@y.test", "c", "une ligne"),
+    ("gmail", "benali" + chr(0x2029) + "x@ecole.test", "s", "c", "Adresse"),
+    ("gmail", "benali@ecole.test", "s", "\ud800", "Brouillon impossible"),          # caractère isolé : message fixe
+    ("gmail", "benali@ecole.test", "s", "c" * 10_001, "Corps trop long"),
+])
+def test_drafts_backend_rejects_invalid_messages_before_any_api_call(compte, a, sujet, corps, message):
+    backend, drafts = _brouillons()
+    with pytest.raises(ValueError, match=message):
+        backend.create_draft(compte, a, sujet, corps)
+    assert drafts.calls == []
+
+
+@pytest.mark.parametrize("erreur,attendu", [
+    (_http_error(403), "connect_gmail.py --brouillons"),
+    (_http_error(500), "Échec de la création du brouillon"),
+    (RefreshError("PRIVATE_REFRESH_ERROR_CONTENT"), "connect_gmail.py --brouillons"),
+])
+def test_drafts_errors_are_readable_and_contain_no_content(erreur, attendu):
+    backend, _ = _brouillons(erreur)
+    with pytest.raises(RuntimeError) as exc:
+        backend.create_draft("gmail", "benali@ecole.test", "Créneau", "TEXTE_PRIVE_DU_BROUILLON")
+    assert attendu in str(exc.value)
+    assert "PRIVATE" not in str(exc.value) and "TEXTE_PRIVE" not in str(exc.value)
+
+
+def test_drafts_are_capped_per_launch():
+    from mail_backend import MAX_BROUILLONS
+    backend, drafts = _brouillons()
+    for _ in range(MAX_BROUILLONS):
+        backend.create_draft("gmail", "benali@ecole.test", "s", "c")
+    with pytest.raises(ValueError, match="Limite de brouillons"):
+        backend.create_draft("gmail", "benali@ecole.test", "s", "c")
+    assert len(drafts.calls) == MAX_BROUILLONS
+
+
 # --- filtres de recherche (expéditeur, sujet, date, heure, non lus) --------------------------------
 
 def _ms(texte_utc: str) -> str:
